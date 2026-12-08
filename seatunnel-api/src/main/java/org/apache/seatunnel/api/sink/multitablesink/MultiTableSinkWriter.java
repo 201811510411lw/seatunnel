@@ -17,6 +17,8 @@
 
 package org.apache.seatunnel.api.sink.multitablesink;
 
+import org.apache.seatunnel.api.common.metrics.TableMetrics;
+import org.apache.seatunnel.api.common.metrics.TableMetricsProvider;
 import org.apache.seatunnel.api.sink.MultiTableResourceManager;
 import org.apache.seatunnel.api.sink.SinkWriter;
 import org.apache.seatunnel.api.sink.SupportMultiTableSinkWriter;
@@ -48,7 +50,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 @Slf4j
 public class MultiTableSinkWriter
         implements SinkWriter<SeaTunnelRow, MultiTableCommitInfo, MultiTableState>,
-                SupportSchemaEvolutionSinkWriter {
+                SupportSchemaEvolutionSinkWriter,
+                TableMetricsProvider {
 
     private final Map<SinkIdentifier, SinkWriter<SeaTunnelRow, ?, ?>> sinkWriters;
     private final Map<SinkIdentifier, SinkWriter.Context> sinkWritersContext;
@@ -108,6 +111,19 @@ public class MultiTableSinkWriter
         }
         log.info("init multi table sink writer, queue size: {}", queueSize);
         initResourceManager(queueSize);
+    }
+
+    @Override
+    public List<TableMetrics> tableMetrics() {
+        List<TableMetrics> result = new ArrayList<>();
+        for (SinkWriter<SeaTunnelRow, ?, ?> writer : sinkWriters.values()) {
+            if (!(writer instanceof TableMetricsProvider)) {
+                return java.util.Collections.singletonList(
+                        TableMetrics.unavailable("sink", "SINK_METRICS_UNSUPPORTED"));
+            }
+            result.addAll(((TableMetricsProvider) writer).tableMetrics());
+        }
+        return result;
     }
 
     private void initResourceManager(int queueSize) {

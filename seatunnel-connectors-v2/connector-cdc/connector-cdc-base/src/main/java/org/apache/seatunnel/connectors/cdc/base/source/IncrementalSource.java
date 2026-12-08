@@ -252,7 +252,8 @@ public abstract class IncrementalSource<T, C extends SourceConfig>
 
     protected RecordEmitter<SourceRecords, T, SourceSplitStateBase> createRecordEmitter(
             SourceConfig sourceConfig, SourceReader.Context context) {
-        return new IncrementalSourceRecordEmitter<>(deserializationSchema, offsetFactory, context);
+        return new IncrementalSourceRecordEmitter<>(
+                deserializationSchema, offsetFactory, context, "MySQL-CDC".equals(getPluginName()));
     }
 
     @Override

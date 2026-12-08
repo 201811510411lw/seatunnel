@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -140,5 +141,58 @@ public class SeaTunnelRowTest {
         Map<String, String> map = Collections.singletonMap("key", "value");
         SeaTunnelRow row = new SeaTunnelRow(new Object[] {map});
         Assertions.assertEquals(8, row.getBytesSize());
+    }
+
+    @Test
+    void checkedSizeUsesOfficialFormulaWithoutCachedSize() {
+        Map<String, Object> nested = new LinkedHashMap<>();
+        nested.put("key", new Object[] {"中", 3L, new byte[] {1, 2}});
+        SeaTunnelRow row =
+                new SeaTunnelRow(
+                        new Object[] {
+                            null,
+                            "中文",
+                            7,
+                            8L,
+                            new byte[] {1, 2, 3},
+                            new String[] {"abc", null},
+                            new Integer[] {1, null, 2},
+                            nested
+                        });
+        Assertions.assertEquals(row.getBytesSize(), row.getBytesSizeChecked());
+        row.setField(1, "中文测试");
+        Assertions.assertEquals(row.getBytesSize() + 2, row.getBytesSizeChecked());
+    }
+
+    @Test
+    void typedNestedArrayRetainsTypedEstimate() {
+        BigDecimal[][] nested = new BigDecimal[][] {{new BigDecimal("1.00"), null}, {null}};
+        SeaTunnelRow row = new SeaTunnelRow(new Object[] {nested});
+        ArrayType<BigDecimal[], BigDecimal> decimalArray =
+                new ArrayType<>(BigDecimal[].class, new DecimalType(10, 2));
+        SeaTunnelRowType rowType =
+                new SeaTunnelRowType(
+                        new String[] {"nested"},
+                        new SeaTunnelDataType<?>[] {
+                            new ArrayType<>(BigDecimal[][].class, decimalArray)
+                        });
+        Assertions.assertEquals(108, row.getBytesSize(rowType));
+        Assertions.assertEquals(36, new SeaTunnelRow(new Object[] {nested}).getBytesSize());
+    }
+
+    @Test
+    void checkedSizeRejectsTopLevelAndNestedPositiveWraparound() {
+        byte[] oneMib = new byte[1024 * 1024];
+        Object[] repeated = new Object[4097];
+        Arrays.fill(repeated, oneMib);
+        SeaTunnelRow topLevel = new SeaTunnelRow(repeated);
+        Assertions.assertEquals(oneMib.length, topLevel.getBytesSize());
+        Assertions.assertThrows(ArithmeticException.class, topLevel::getBytesSizeChecked);
+
+        Map<String, Object> nested = new LinkedHashMap<>();
+        nested.put("k", repeated);
+        SeaTunnelRow nestedRow = new SeaTunnelRow(new Object[] {nested});
+        Assertions.assertEquals(oneMib.length + 1, nestedRow.getBytesSize());
+        Assertions.assertThrows(ArithmeticException.class, nestedRow::getBytesSizeChecked);
     }
 }

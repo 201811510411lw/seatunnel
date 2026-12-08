@@ -212,11 +212,15 @@ public final class SeaTunnelRow implements Serializable {
     }
 
     private int getBytesForArray(Object v, SeaTunnelDataType<?> dataType) {
+        return getBytesForArray(v, dataType, false);
+    }
+
+    private int getBytesForArray(Object v, SeaTunnelDataType<?> dataType, boolean checked) {
         switch (dataType.getSqlType()) {
             case STRING:
                 int s = 0;
                 for (String i : ((String[]) v)) {
-                    s += i == null ? 0 : i.length();
+                    s = addSize(s, i == null ? 0 : i.length(), checked);
                 }
                 return s;
             case BOOLEAN:
@@ -224,23 +228,29 @@ public final class SeaTunnelRow implements Serializable {
             case TINYINT:
                 return getArrayNotNullSize((Byte[]) v);
             case SMALLINT:
-                return getArrayNotNullSize((Short[]) v) * 2;
+                return multiplySize(getArrayNotNullSize((Short[]) v), 2, checked);
             case INT:
-                return getArrayNotNullSize((Integer[]) v) * 4;
+                return multiplySize(getArrayNotNullSize((Integer[]) v), 4, checked);
             case FLOAT:
-                return getArrayNotNullSize((Float[]) v) * 4;
+                return multiplySize(getArrayNotNullSize((Float[]) v), 4, checked);
             case BIGINT:
-                return getArrayNotNullSize((Long[]) v) * 8;
+                return multiplySize(getArrayNotNullSize((Long[]) v), 8, checked);
             case DOUBLE:
-                return getArrayNotNullSize((Double[]) v) * 8;
+                return multiplySize(getArrayNotNullSize((Double[]) v), 8, checked);
             case ARRAY:
                 int total = 0;
                 for (Object elem : (Object[]) v) {
-                    total += getBytesForValue(elem, dataType);
+                    total =
+                            addSize(
+                                    total,
+                                    checked
+                                            ? getBytesForValue(elem, true)
+                                            : getBytesForValue(elem, dataType),
+                                    checked);
                 }
                 return total;
             case MAP:
-                return getArrayMapNotNullSize(v);
+                return getArrayMapNotNullSize(v, checked);
             case NULL:
             default:
                 return 0;
@@ -257,12 +267,17 @@ public final class SeaTunnelRow implements Serializable {
         return c;
     }
 
-    private int getArrayMapNotNullSize(Object v) {
+    private int getArrayMapNotNullSize(Object v, boolean checked) {
         int size = 0;
         if (Objects.nonNull(v)) {
             for (Map o : (Map[]) v) {
                 for (Map.Entry<?, ?> entry : ((Map<?, ?>) o).entrySet()) {
-                    size += getBytesForValue(entry.getKey()) + getBytesForValue(entry.getValue());
+                    int entrySize =
+                            addSize(
+                                    getBytesForValue(entry.getKey(), checked),
+                                    getBytesForValue(entry.getValue(), checked),
+                                    checked);
+                    size = addSize(size, entrySize, checked);
                 }
             }
         }
@@ -281,7 +296,22 @@ public final class SeaTunnelRow implements Serializable {
         return size;
     }
 
+    /**
+     * SeaTunnel's ordinary size estimate with checked arithmetic and without the row size cache.
+     */
+    public int getBytesSizeChecked() {
+        int total = 0;
+        for (Object field : fields) {
+            total = addSize(total, getBytesForValue(field, true), true);
+        }
+        return total;
+    }
+
     private int getBytesForValue(Object v) {
+        return getBytesForValue(v, false);
+    }
+
+    private int getBytesForValue(Object v, boolean checked) {
         if (v == null) {
             return 0;
         }
@@ -312,29 +342,34 @@ public final class SeaTunnelRow implements Serializable {
             case "OffsetDateTime":
                 return 48;
             case "String[]":
-                return getBytesForArray(v, BasicType.STRING_TYPE);
+                return getBytesForArray(v, BasicType.STRING_TYPE, checked);
             case "Boolean[]":
-                return getBytesForArray(v, BasicType.BOOLEAN_TYPE);
+                return getBytesForArray(v, BasicType.BOOLEAN_TYPE, checked);
             case "Byte[]":
-                return getBytesForArray(v, BasicType.BYTE_TYPE);
+                return getBytesForArray(v, BasicType.BYTE_TYPE, checked);
             case "Short[]":
-                return getBytesForArray(v, BasicType.SHORT_TYPE);
+                return getBytesForArray(v, BasicType.SHORT_TYPE, checked);
             case "Integer[]":
-                return getBytesForArray(v, BasicType.INT_TYPE);
+                return getBytesForArray(v, BasicType.INT_TYPE, checked);
             case "Long[]":
-                return getBytesForArray(v, BasicType.LONG_TYPE);
+                return getBytesForArray(v, BasicType.LONG_TYPE, checked);
             case "Float[]":
-                return getBytesForArray(v, BasicType.FLOAT_TYPE);
+                return getBytesForArray(v, BasicType.FLOAT_TYPE, checked);
             case "Double[]":
-                return getBytesForArray(v, BasicType.DOUBLE_TYPE);
+                return getBytesForArray(v, BasicType.DOUBLE_TYPE, checked);
             case "Map[]":
                 return getBytesForArray(
-                        v, new MapType<>(BasicType.STRING_TYPE, BasicType.INT_TYPE));
+                        v, new MapType<>(BasicType.STRING_TYPE, BasicType.INT_TYPE), checked);
             case "HashMap":
             case "LinkedHashMap":
                 int size = 0;
                 for (Map.Entry<?, ?> entry : ((Map<?, ?>) v).entrySet()) {
-                    size += getBytesForValue(entry.getKey()) + getBytesForValue(entry.getValue());
+                    int entrySize =
+                            addSize(
+                                    getBytesForValue(entry.getKey(), checked),
+                                    getBytesForValue(entry.getValue(), checked),
+                                    checked);
+                    size = addSize(size, entrySize, checked);
                 }
                 return size;
             case "HeapByteBuffer":
@@ -344,28 +379,39 @@ public final class SeaTunnelRow implements Serializable {
                 int rowSize = 0;
                 SeaTunnelRow row = (SeaTunnelRow) v;
                 for (int i = 0; i < row.fields.length; i++) {
-                    rowSize += getBytesForValue(row.fields[i]);
+                    rowSize = addSize(rowSize, getBytesForValue(row.fields[i], checked), checked);
                 }
                 return rowSize;
             default:
                 if (v.getClass().isArray() && v instanceof Object[]) {
                     int sum = 0;
                     for (Object o : (Object[]) v) {
-                        sum += getBytesForValue(o);
+                        sum = addSize(sum, getBytesForValue(o, checked), checked);
                     }
                     return sum;
                 }
                 if (v instanceof Map) {
                     int mapSize = 0;
                     for (Map.Entry<?, ?> entry : ((Map<?, ?>) v).entrySet()) {
-                        mapSize +=
-                                getBytesForValue(entry.getKey())
-                                        + getBytesForValue(entry.getValue());
+                        int entrySize =
+                                addSize(
+                                        getBytesForValue(entry.getKey(), checked),
+                                        getBytesForValue(entry.getValue(), checked),
+                                        checked);
+                        mapSize = addSize(mapSize, entrySize, checked);
                     }
                     return mapSize;
                 }
                 throw new UnsupportedOperationException("Unsupported type: " + clazz);
         }
+    }
+
+    private static int addSize(int left, int right, boolean checked) {
+        return checked ? Math.addExact(left, right) : left + right;
+    }
+
+    private static int multiplySize(int left, int right, boolean checked) {
+        return checked ? Math.multiplyExact(left, right) : left * right;
     }
 
     @Override

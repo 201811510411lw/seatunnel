@@ -23,6 +23,7 @@ import org.apache.seatunnel.api.source.Collector;
 import org.apache.seatunnel.api.source.SourceReader;
 import org.apache.seatunnel.api.source.event.MessageDelayedEvent;
 import org.apache.seatunnel.api.table.schema.event.SchemaChangeEvent;
+import org.apache.seatunnel.connectors.cdc.base.source.event.CdcProgressPhase;
 import org.apache.seatunnel.connectors.cdc.base.source.event.CompletedSnapshotPhaseEvent;
 import org.apache.seatunnel.connectors.cdc.base.source.offset.Offset;
 import org.apache.seatunnel.connectors.cdc.base.source.offset.OffsetFactory;
@@ -41,6 +42,7 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.function.LongSupplier;
 
 import static org.apache.seatunnel.connectors.cdc.base.source.split.wartermark.WatermarkEvent.isHighWatermarkEvent;
 import static org.apache.seatunnel.connectors.cdc.base.source.split.wartermark.WatermarkEvent.isLowWatermarkEvent;
@@ -69,6 +71,8 @@ public class IncrementalSourceRecordEmitter<T>
     protected final DebeziumDeserializationSchema<T> debeziumDeserializationSchema;
     protected final OutputCollector<T> outputCollector;
 
+    private final CdcDelayMetrics cdcDelay;
+
     protected final OffsetFactory offsetFactory;
 
     protected final SourceReader.Context context;
@@ -82,6 +86,23 @@ public class IncrementalSourceRecordEmitter<T>
             DebeziumDeserializationSchema<T> debeziumDeserializationSchema,
             OffsetFactory offsetFactory,
             SourceReader.Context context) {
+        this(debeziumDeserializationSchema, offsetFactory, context, false);
+    }
+
+    public IncrementalSourceRecordEmitter(
+            DebeziumDeserializationSchema<T> schema,
+            OffsetFactory factory,
+            SourceReader.Context context,
+            boolean mysql) {
+        this(schema, factory, context, mysql, System::currentTimeMillis);
+    }
+
+    IncrementalSourceRecordEmitter(
+            DebeziumDeserializationSchema<T> debeziumDeserializationSchema,
+            OffsetFactory offsetFactory,
+            SourceReader.Context context,
+            boolean mysql,
+            LongSupplier clock) {
         this.debeziumDeserializationSchema = debeziumDeserializationSchema;
         this.outputCollector = new OutputCollector<>();
         this.offsetFactory = offsetFactory;
@@ -89,6 +110,12 @@ public class IncrementalSourceRecordEmitter<T>
         this.recordFetchDelay = context.getMetricsContext().counter(CDC_RECORD_FETCH_DELAY);
         this.recordEmitDelay = context.getMetricsContext().counter(CDC_RECORD_EMIT_DELAY);
         this.eventListener = context.getEventListener();
+        this.cdcDelay = new CdcDelayMetrics(mysql, clock);
+        try {
+            context.getMetricsContext().gauge("chronoforgeCdcDelay", cdcDelay::json);
+        } catch (RuntimeException unavailable) {
+            log.warn("CDC delay metric registration unavailable");
+        }
     }
 
     @Override
@@ -99,9 +126,17 @@ public class IncrementalSourceRecordEmitter<T>
         while (elementIterator.hasNext()) {
             SourceRecord next = elementIterator.next();
             reportMetrics(next);
+            outputCollector.emitted = false;
             processElement(next, collector, splitState);
+            if (outputCollector.emitted) {
+                cdcDelay.record(next, splitState);
+            }
             markEnterPureIncrementPhase(next, splitState);
         }
+    }
+
+    public void observeCdcPhase(CdcProgressPhase phase) {
+        cdcDelay.phase(phase);
     }
 
     protected void reportMetrics(SourceRecord element) {
@@ -203,10 +238,12 @@ public class IncrementalSourceRecordEmitter<T>
 
     private class OutputCollector<T> implements Collector<T> {
         private Collector<T> output;
+        private boolean emitted;
 
         @Override
         public void collect(T record) {
             output.collect(record);
+            emitted = true;
         }
 
         @Override

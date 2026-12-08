@@ -21,6 +21,8 @@ import org.apache.seatunnel.shade.com.google.common.annotations.VisibleForTestin
 import org.apache.seatunnel.shade.org.apache.commons.lang3.StringUtils;
 
 import org.apache.seatunnel.api.common.JobContext;
+import org.apache.seatunnel.api.common.metrics.TableMetrics;
+import org.apache.seatunnel.api.common.metrics.TableMetricsProvider;
 import org.apache.seatunnel.api.configuration.ReadonlyConfig;
 import org.apache.seatunnel.api.sink.SinkWriter;
 import org.apache.seatunnel.api.sink.SupportMultiTableSinkWriter;
@@ -75,7 +77,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.disk.IOManagerImpl.splitPaths;
@@ -84,7 +88,14 @@ import static org.apache.paimon.disk.IOManagerImpl.splitPaths;
 public class PaimonSinkWriter
         implements SinkWriter<SeaTunnelRow, PaimonCommitInfo, PaimonSinkState>,
                 SupportMultiTableSinkWriter<Void>,
-                SupportSchemaEvolutionSinkWriter {
+                SupportSchemaEvolutionSinkWriter,
+                TableMetricsProvider {
+
+    private final TableMetrics tableMetrics;
+
+    private final String metricsTable;
+
+    private final PaimonCommitMetrics commitMetrics;
 
     private final String commitUser;
 
@@ -140,6 +151,7 @@ public class PaimonSinkWriter
         // can still be pending outside writer state. Only then is it safe to reopen TableWrite.
         recoveryCommitUser = state.getCommitUser();
         recoveryCheckpointId = state.getCheckpointId();
+        commitMetrics.restoredBoundary(state.getCheckpointId());
         tableWriteClose(tableWrite);
         tableWrite = null;
     }
@@ -148,46 +160,104 @@ public class PaimonSinkWriter
         if (recoveryCommitUser == null) {
             return;
         }
-        long timeoutNanos =
-                TimeUnit.MILLISECONDS.toNanos(
-                        Math.max(0L, Math.min(30_000L, paimonTable.coreOptions().commitTimeout())));
-        long started = System.nanoTime();
         SnapshotManager snapshotManager = paimonTable.snapshotManager();
-        while (true) {
-            Optional<Snapshot> snapshot;
-            try {
-                snapshot =
+        awaitRecoveredGlobalCommit(
+                recoveryCommitUser,
+                recoveryCheckpointId,
+                paimonTable.coreOptions().commitTimeout(),
+                () ->
                         PaimonSecurityContext.runSecured(
                                 () -> {
                                     snapshotManager.invalidateCache();
                                     return snapshotManager.latestSnapshotOfUser(recoveryCommitUser);
-                                });
+                                }),
+                System::nanoTime,
+                TimeUnit.NANOSECONDS::sleep);
+        newTableWrite();
+        recoveryCommitUser = null;
+    }
+
+    @VisibleForTesting
+    static void awaitRecoveredGlobalCommit(
+            String commitUser,
+            long checkpointId,
+            long timeoutMillis,
+            Callable<Optional<Snapshot>> snapshotLookup,
+            LongSupplier nanoTime,
+            RecoveryWait wait)
+            throws IOException {
+        // Paimon uses Long.MAX_VALUE when commit.timeout is absent. An unrelated short cap can
+        // cancel a valid global recovery while its ordered, per-table commits are still
+        // progressing.
+        // The budget limits polling, not an in-flight storage call; task cancellation and storage
+        // timeouts remain responsible for interrupting that call.
+        boolean unbounded = timeoutMillis == Long.MAX_VALUE;
+        long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMillis));
+        long started = nanoTime.getAsLong();
+        long lastWaitLog = started;
+        boolean waitLogged = false;
+        while (true) {
+            checkRecoveryInterrupted();
+            Optional<Snapshot> snapshot;
+            try {
+                snapshot = snapshotLookup.call();
             } catch (Exception failure) {
+                if (failure instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
                 throw new IOException("Unable to verify recovered Paimon global commit", failure);
             }
-            if (snapshot.isPresent() && snapshot.get().commitIdentifier() >= recoveryCheckpointId) {
-                newTableWrite();
-                recoveryCommitUser = null;
+            checkRecoveryInterrupted();
+            if (snapshot.isPresent()
+                    && commitUser.equals(snapshot.get().commitUser())
+                    && snapshot.get().commitIdentifier() >= checkpointId) {
                 return;
             }
-            long remainingNanos = timeoutNanos - (System.nanoTime() - started);
+            long now = nanoTime.getAsLong();
+            long elapsedNanos = now - started;
+            if (!waitLogged || now - lastWaitLog >= TimeUnit.SECONDS.toNanos(30)) {
+                log.info(
+                        "Waiting for recovered Paimon global commit: commitUser={}, "
+                                + "requiredCheckpoint={}, lastConfirmedCheckpoint={}, "
+                                + "elapsedMillis={}, timeoutMillis={}",
+                        commitUser,
+                        checkpointId,
+                        snapshot.map(Snapshot::commitIdentifier).orElse(-1L),
+                        TimeUnit.NANOSECONDS.toMillis(elapsedNanos),
+                        unbounded ? "unbounded" : Math.max(0L, timeoutMillis));
+                lastWaitLog = now;
+                waitLogged = true;
+            }
+            long remainingNanos = unbounded ? Long.MAX_VALUE : timeoutNanos - elapsedNanos;
             if (remainingNanos <= 0) {
                 throw new IOException(
                         "Timed out waiting for Paimon global commit at checkpoint "
-                                + recoveryCheckpointId
+                                + checkpointId
                                 + "; last confirmed checkpoint="
                                 + snapshot.map(Snapshot::commitIdentifier).orElse(-1L)
                                 + "; refusing to write or checkpoint incomplete recovery");
             }
             try {
-                TimeUnit.NANOSECONDS.sleep(
-                        Math.min(TimeUnit.MILLISECONDS.toNanos(50), remainingNanos));
+                wait.sleep(Math.min(TimeUnit.MILLISECONDS.toNanos(50), remainingNanos));
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 throw new IOException(
                         "Interrupted while waiting for Paimon global commit", interrupted);
             }
         }
+    }
+
+    private static void checkRecoveryInterrupted() throws IOException {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new IOException(
+                    "Interrupted while waiting for Paimon global commit",
+                    new InterruptedException());
+        }
+    }
+
+    @FunctionalInterface
+    interface RecoveryWait {
+        void sleep(long nanos) throws InterruptedException;
     }
 
     public PaimonSinkWriter(
@@ -204,10 +274,28 @@ public class PaimonSinkWriter
         this.seaTunnelRowType = this.sourceTableSchema.toPhysicalRowDataType();
         this.jobContext = jobContext;
         this.paimonTablePath = catalogTable.getTablePath();
+        this.metricsTable =
+                TablePath.of(paimonTablePath.getDatabaseName(), paimonTablePath.getTableName())
+                        .getFullName();
+        this.tableMetrics =
+                new TableMetrics("sink", java.util.Collections.singletonList(metricsTable));
         this.paimonCatalog = PaimonCatalog.loadPaimonCatalog(readonlyConfig);
         this.paimonCatalog.open();
         this.paimonTable = (FileStoreTable) paimonFileStoretable;
         this.commitUser = commitUser;
+        this.commitMetrics =
+                new PaimonCommitMetrics(
+                        tableMetrics,
+                        metricsTable,
+                        commitUser,
+                        () ->
+                                PaimonSecurityContext.runSecured(
+                                        () -> {
+                                            SnapshotManager manager =
+                                                    this.paimonTable.snapshotManager();
+                                            manager.invalidateCache();
+                                            return manager.latestSnapshotOfUser(commitUser);
+                                        }));
         CoreOptions.ChangelogProducer changelogProducer =
                 this.paimonTable.coreOptions().changelogProducer();
         if (Objects.nonNull(paimonSinkConfig.getChangelogProducer())
@@ -275,6 +363,7 @@ public class PaimonSinkWriter
         if (Objects.isNull(states) || states.isEmpty()) {
             return;
         }
+        states.forEach(state -> commitMetrics.restoredBoundary(state.getCheckpointId()));
         try (TableCommitImpl tableCommit = paimonTable.newCommit(states.get(0).getCommitUser())) {
             Map<Long, List<CommitMessage>> commitMessagesMap =
                     states.stream()
@@ -301,8 +390,17 @@ public class PaimonSinkWriter
     }
 
     @Override
+    public List<TableMetrics> tableMetrics() {
+        return java.util.Collections.singletonList(tableMetrics);
+    }
+
+    @Override
     public void write(SeaTunnelRow element) throws IOException {
+        if (TableMetrics.isControl(element)) {
+            return;
+        }
         awaitRecoveredGlobalCommit();
+        Long payloadBytes = TableMetrics.payloadBytes(element);
         InternalRow rowData =
                 writeRouting == null
                         ? RowConverter.reconvert(element, seaTunnelRowType, sinkPaimonTableSchema)
@@ -328,6 +426,7 @@ public class PaimonSinkWriter
                         } else {
                             tableWrite.write(rowData);
                         }
+                        tableMetrics.record(metricsTable, payloadBytes);
                         return null;
                     });
         } catch (Exception e) {
@@ -396,6 +495,11 @@ public class PaimonSinkWriter
                 bucketAssigners.clear();
                 assigners.forEach(assigner -> assigner.prepareCommit(checkpointId));
             }
+            try {
+                commitMetrics.prepared(checkpointId);
+            } catch (RuntimeException unavailableMetric) {
+                tableMetrics.commitUnavailable(metricsTable);
+            }
             return Optional.of(new PaimonCommitInfo(fileCommittables, checkpointId, commitUser));
         } catch (Exception e) {
             throw new PaimonConnectorException(
@@ -424,6 +528,7 @@ public class PaimonSinkWriter
 
     @Override
     public void close() throws IOException {
+        commitMetrics.close();
         try {
             tableWriteClose(this.tableWrite);
         } finally {

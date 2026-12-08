@@ -71,6 +71,7 @@ public class IncrementalSourceReader<T, C extends SourceConfig>
 
     private volatile boolean running = false;
     private final int subtaskId;
+    private final RecordEmitter<SourceRecords, T, SourceSplitStateBase> delayRecordEmitter;
 
     private final C sourceConfig;
     private final DebeziumDeserializationSchema<T> debeziumDeserializationSchema;
@@ -97,6 +98,7 @@ public class IncrementalSourceReader<T, C extends SourceConfig>
                 recordEmitter,
                 options,
                 context);
+        this.delayRecordEmitter = recordEmitter;
         this.dataSourceDialect = dataSourceDialect;
         this.sourceConfig = sourceConfig;
         this.finishedUnackedSplits = new ConcurrentHashMap<>();
@@ -116,6 +118,10 @@ public class IncrementalSourceReader<T, C extends SourceConfig>
             }
         } else if (sourceEvent instanceof CdcProgressEvent) {
             cdcProgressJson = ((CdcProgressEvent) sourceEvent).toJson();
+            if (delayRecordEmitter instanceof IncrementalSourceRecordEmitter) {
+                ((IncrementalSourceRecordEmitter<?>) delayRecordEmitter)
+                        .observeCdcPhase(((CdcProgressEvent) sourceEvent).getPhase());
+            }
         } else {
             super.handleSourceEvent(sourceEvent);
         }

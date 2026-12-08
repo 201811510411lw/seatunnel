@@ -17,11 +17,15 @@
 
 package org.apache.seatunnel.translation.flink.metric;
 
+import org.apache.seatunnel.shade.com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.seatunnel.shade.com.fasterxml.jackson.databind.node.ObjectNode;
+
 import org.apache.seatunnel.api.common.metrics.Counter;
 import org.apache.seatunnel.api.common.metrics.Gauge;
 import org.apache.seatunnel.api.common.metrics.Meter;
 import org.apache.seatunnel.api.common.metrics.Metric;
 import org.apache.seatunnel.api.common.metrics.MetricsContext;
+import org.apache.seatunnel.api.common.metrics.TableMetrics;
 
 import org.apache.flink.metrics.MeterView;
 import org.apache.flink.streaming.api.operators.StreamingRuntimeContext;
@@ -33,6 +37,8 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class FlinkMetricContext implements MetricsContext {
+
+    private static final ObjectMapper JSON = new ObjectMapper();
 
     private static final Logger LOGGER = LoggerFactory.getLogger(FlinkMetricContext.class);
 
@@ -77,7 +83,59 @@ public class FlinkMetricContext implements MetricsContext {
 
     @Override
     public <T> Gauge<T> gauge(String name, Gauge<T> gauge) {
-        runtimeContext.getMetricGroup().gauge(name, gauge::getValue);
+        final boolean tableMetrics = TableMetrics.GAUGE.equals(name);
+        if (tableMetrics || "chronoforgeCdcDelay".equals(name)) {
+            // REST metric caches can outlive an execution attempt. Bind the value itself to
+            // the task that produced its counters, rather than trusting the endpoint alone.
+            final String jobId = runtimeContext.getJobId().toHexString();
+            final int subtaskIndex = runtimeContext.getIndexOfThisSubtask();
+            final int attemptNumber = runtimeContext.getAttemptNumber();
+            runtimeContext
+                    .getMetricGroup()
+                    .gauge(
+                            name,
+                            () -> {
+                                ObjectNode payload;
+                                try {
+                                    String raw = String.valueOf(gauge.getValue());
+                                    if (!tableMetrics && raw.length() > 4096) {
+                                        throw new IllegalArgumentException(
+                                                "CDC delay payload exceeds size limit");
+                                    }
+                                    payload = (ObjectNode) JSON.readTree(raw);
+                                    if (payload == null) {
+                                        throw new IllegalArgumentException(
+                                                "Missing metrics object");
+                                    }
+                                } catch (Exception invalid) {
+                                    payload = JSON.createObjectNode();
+                                    payload.put("version", tableMetrics ? 2 : 1);
+                                    payload.put("complete", false);
+                                    if (tableMetrics) {
+                                        payload.put("truncated", false);
+                                        payload.put("failureReason", "SERIALIZATION_FAILED");
+                                        payload.putArray("tables");
+                                    } else {
+                                        payload.put("failureCode", "SERIALIZATION_FAILED");
+                                    }
+                                }
+                                payload.put("jobId", jobId);
+                                payload.put("subtaskIndex", subtaskIndex);
+                                payload.put("attemptNumber", attemptNumber);
+                                payload.put("sampledAt", System.currentTimeMillis());
+                                String value = payload.toString();
+                                if (tableMetrics && !TableMetrics.fitsMetricDump(value)) {
+                                    payload.put("complete", false);
+                                    payload.put("truncated", true);
+                                    payload.put("failureReason", "TABLE_LIMIT_EXCEEDED");
+                                    payload.putArray("tables");
+                                    return payload.toString();
+                                }
+                                return value;
+                            });
+        } else {
+            runtimeContext.getMetricGroup().gauge(name, gauge::getValue);
+        }
         return gauge;
     }
 

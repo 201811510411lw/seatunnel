@@ -23,21 +23,26 @@ import org.apache.seatunnel.api.common.metrics.Counter;
 import org.apache.seatunnel.api.common.metrics.Meter;
 import org.apache.seatunnel.api.common.metrics.MetricNames;
 import org.apache.seatunnel.api.common.metrics.MetricsContext;
+import org.apache.seatunnel.api.common.metrics.TableMetrics;
 import org.apache.seatunnel.api.source.Collector;
 import org.apache.seatunnel.api.table.schema.event.SchemaChangeEvent;
 import org.apache.seatunnel.api.table.type.SeaTunnelRow;
 import org.apache.seatunnel.core.starter.flowcontrol.FlowControlGate;
 import org.apache.seatunnel.core.starter.flowcontrol.FlowControlStrategy;
+import org.apache.seatunnel.translation.flink.metric.FlinkTableMetricsRegistrar;
 
 import org.apache.flink.api.connector.source.ReaderOutput;
 
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.Collections;
 import java.util.HashMap;
 
 /** The implementation of {@link Collector} for flink engine. */
 @Slf4j
 public class FlinkRowCollector implements Collector<SeaTunnelRow> {
+
+    private final TableMetrics tableMetrics;
 
     private ReaderOutput<SeaTunnelRow> readerOutput;
 
@@ -49,23 +54,48 @@ public class FlinkRowCollector implements Collector<SeaTunnelRow> {
 
     private final Meter sourceReadQPS;
 
+    private final Meter sourceReadBytesPerSecond;
+
     private boolean emptyThisPollNext = true;
 
     public FlinkRowCollector(Config envConfig, MetricsContext metricsContext) {
+        this(
+                envConfig,
+                metricsContext,
+                TableMetrics.unavailable("source", "TABLE_CATALOG_UNAVAILABLE"));
+    }
+
+    public FlinkRowCollector(
+            Config envConfig, MetricsContext metricsContext, TableMetrics tableMetrics) {
+        this.tableMetrics = tableMetrics;
+        FlinkTableMetricsRegistrar.register(
+                metricsContext, () -> Collections.singletonList(tableMetrics));
         this.flowControlGate = FlowControlGate.create(FlowControlStrategy.fromConfig(envConfig));
         this.sourceReadCount = metricsContext.counter(MetricNames.SOURCE_RECEIVED_COUNT);
         this.sourceReadBytes = metricsContext.counter(MetricNames.SOURCE_RECEIVED_BYTES);
         this.sourceReadQPS = metricsContext.meter(MetricNames.SOURCE_RECEIVED_QPS);
+        this.sourceReadBytesPerSecond =
+                metricsContext.meter(MetricNames.SOURCE_RECEIVED_BYTES_PER_SECONDS);
     }
 
     @Override
     public void collect(SeaTunnelRow record) {
+        // Chained transforms may mutate the same row (including TableMerge's table identity).
+        String sourceTable = record.getTableId();
+        boolean control = TableMetrics.isControl(record);
+        Long payloadBytes = control ? null : TableMetrics.payloadBytes(record);
         flowControlGate.audit(record);
         try {
             readerOutput.collect(record);
-            sourceReadCount.inc();
-            sourceReadBytes.inc(record.getBytesSize());
-            sourceReadQPS.markEvent();
+            if (!control) {
+                tableMetrics.record(sourceTable, payloadBytes);
+                sourceReadCount.inc();
+                sourceReadQPS.markEvent();
+                if (payloadBytes != null) {
+                    sourceReadBytes.inc(payloadBytes);
+                    sourceReadBytesPerSecond.markEvent(payloadBytes);
+                }
+            }
             emptyThisPollNext = false;
         } catch (Exception e) {
             throw new RuntimeException(e);

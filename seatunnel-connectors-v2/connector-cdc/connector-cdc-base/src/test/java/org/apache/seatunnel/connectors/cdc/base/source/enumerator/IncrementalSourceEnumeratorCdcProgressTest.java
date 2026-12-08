@@ -24,6 +24,7 @@ import org.apache.seatunnel.connectors.cdc.base.source.enumerator.state.Snapshot
 import org.apache.seatunnel.connectors.cdc.base.source.event.CdcProgressEvent;
 import org.apache.seatunnel.connectors.cdc.base.source.event.CdcProgressPhase;
 import org.apache.seatunnel.connectors.cdc.base.source.event.CompletedSnapshotPhaseEvent;
+import org.apache.seatunnel.connectors.cdc.base.source.event.IncrementalSplitReportEvent;
 import org.apache.seatunnel.connectors.cdc.base.source.event.SnapshotSplitWatermark;
 import org.apache.seatunnel.connectors.cdc.base.source.split.IncrementalSplit;
 import org.apache.seatunnel.connectors.cdc.base.source.split.SnapshotSplit;
@@ -40,6 +41,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -50,7 +52,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class IncrementalSourceEnumeratorCdcProgressTest {
 
     @Test
-    void publishesCurrentPhaseOnlyToReaderZeroAndResendsAfterRegistration() {
+    void publishesCurrentPhaseToAllRegisteredReaders() {
         @SuppressWarnings("unchecked")
         SourceSplitEnumerator.Context<SourceSplitBase> context =
                 Mockito.mock(SourceSplitEnumerator.Context.class);
@@ -67,13 +69,106 @@ class IncrementalSourceEnumeratorCdcProgressTest {
         ArgumentCaptor<SourceEvent> event = ArgumentCaptor.forClass(SourceEvent.class);
         Mockito.verify(context, Mockito.times(2))
                 .sendEventToSourceReader(Mockito.eq(0), event.capture());
-        Mockito.verify(context, Mockito.never())
-                .sendEventToSourceReader(Mockito.eq(1), Mockito.any(SourceEvent.class));
+        Mockito.verify(context, Mockito.times(2))
+                .sendEventToSourceReader(Mockito.eq(1), event.capture());
         for (SourceEvent value : event.getAllValues()) {
             assertEquals(
                     CdcProgressPhase.SNAPSHOT_WAITING_CHECKPOINT,
                     ((CdcProgressEvent) value).getPhase());
         }
+    }
+
+    @Test
+    void lateReaderReceivesCurrentPhaseAndSubsequentCheckpointTransition() {
+        @SuppressWarnings("unchecked")
+        SourceSplitEnumerator.Context<SourceSplitBase> context =
+                Mockito.mock(SourceSplitEnumerator.Context.class);
+        SplitAssigner splitAssigner = Mockito.mock(SplitAssigner.class);
+        HashSet<Integer> registered = new HashSet<>(Collections.singleton(0));
+        Mockito.when(context.registeredReaders()).thenReturn(registered);
+        Mockito.when(splitAssigner.getCdcProgress())
+                .thenReturn(new CdcProgressEvent(CdcProgressPhase.SNAPSHOT_WAITING_CHECKPOINT));
+        IncrementalSourceEnumerator enumerator =
+                new IncrementalSourceEnumerator(context, splitAssigner);
+
+        enumerator.registerReader(0);
+        Mockito.verify(context, Mockito.never())
+                .sendEventToSourceReader(Mockito.eq(1), Mockito.any(SourceEvent.class));
+        registered.add(1);
+        enumerator.registerReader(1);
+        Mockito.when(splitAssigner.getCdcProgress())
+                .thenReturn(new CdcProgressEvent(CdcProgressPhase.INCREMENTAL));
+        enumerator.notifyCheckpointComplete(42L);
+
+        ArgumentCaptor<SourceEvent> lateEvents = ArgumentCaptor.forClass(SourceEvent.class);
+        Mockito.verify(context, Mockito.times(2))
+                .sendEventToSourceReader(Mockito.eq(1), lateEvents.capture());
+        assertEquals(
+                CdcProgressPhase.SNAPSHOT_WAITING_CHECKPOINT,
+                ((CdcProgressEvent) lateEvents.getAllValues().get(0)).getPhase());
+        assertEquals(
+                CdcProgressPhase.INCREMENTAL,
+                ((CdcProgressEvent) lateEvents.getAllValues().get(1)).getPhase());
+        ArgumentCaptor<SourceEvent> originalEvents = ArgumentCaptor.forClass(SourceEvent.class);
+        Mockito.verify(context, Mockito.times(3))
+                .sendEventToSourceReader(Mockito.eq(0), originalEvents.capture());
+        assertEquals(
+                CdcProgressPhase.INCREMENTAL,
+                ((CdcProgressEvent) originalEvents.getAllValues().get(2)).getPhase());
+    }
+
+    @Test
+    void checkpointsDoNotSendProgressToReaderAfterNoMoreSplits() throws Exception {
+        assertFinishedReaderDoesNotReceiveProgress(1);
+        assertFinishedReaderDoesNotReceiveProgress(0);
+    }
+
+    private static void assertFinishedReaderDoesNotReceiveProgress(int finishedReader)
+            throws Exception {
+        @SuppressWarnings("unchecked")
+        SourceSplitEnumerator.Context<SourceSplitBase> context =
+                Mockito.mock(SourceSplitEnumerator.Context.class);
+        SplitAssigner splitAssigner = Mockito.mock(SplitAssigner.class);
+        Mockito.when(context.currentParallelism()).thenReturn(2);
+        Mockito.when(context.registeredReaders()).thenReturn(new HashSet<>(Arrays.asList(0, 1)));
+        Mockito.when(splitAssigner.getCdcProgress())
+                .thenReturn(new CdcProgressEvent(CdcProgressPhase.INCREMENTAL));
+        Optional<SourceSplitBase> activeSplit = Optional.of(Mockito.mock(SourceSplitBase.class));
+        Mockito.when(splitAssigner.getNext())
+                .thenReturn(
+                        finishedReader == 0 ? Optional.empty() : activeSplit,
+                        finishedReader == 0 ? activeSplit : Optional.empty(),
+                        Optional.empty());
+        IncrementalSourceEnumerator enumerator =
+                new IncrementalSourceEnumerator(context, splitAssigner);
+        enumerator.registerReader(0);
+        enumerator.registerReader(1);
+        enumerator.handleSourceEvent(0, new IncrementalSplitReportEvent(Collections.emptyList()));
+        enumerator.handleSourceEvent(1, new IncrementalSplitReportEvent(Collections.emptyList()));
+        enumerator.handleSplitRequest(0);
+        enumerator.handleSplitRequest(1);
+        enumerator.run();
+        Mockito.verify(context).signalNoMoreSplits(finishedReader);
+        Mockito.clearInvocations(context);
+
+        // Flink keeps the finished reader registered. A new operator event to it has no recipient
+        // and can make the coordinator checkpoint fail while waiting for event acknowledgements.
+        enumerator.snapshotState(42L);
+        enumerator.notifyCheckpointComplete(42L);
+        enumerator.handleSplitRequest(finishedReader);
+        Mockito.verify(context, Mockito.never())
+                .sendEventToSourceReader(Mockito.eq(finishedReader), Mockito.any(SourceEvent.class));
+        Mockito.verify(context, Mockito.never()).signalNoMoreSplits(finishedReader);
+        Mockito.verify(context, Mockito.times(2))
+                .sendEventToSourceReader(
+                        Mockito.eq(1 - finishedReader), Mockito.any(CdcProgressEvent.class));
+
+        // A replacement attempt must receive current phase evidence again.
+        Mockito.clearInvocations(context);
+        enumerator.registerReader(finishedReader);
+        Mockito.verify(context)
+                .sendEventToSourceReader(
+                        Mockito.eq(finishedReader), Mockito.any(CdcProgressEvent.class));
     }
 
     @Test

@@ -2,6 +2,8 @@
 
 Flink is a powerful high-performance distributed stream processing engine. More information about it you can search for `Apache Flink`
 
+For runtime monitoring, see [Per-table metrics on Flink](flink-table-metrics.md).
+
 ### Set Flink Configuration Information In The Job
 
 Begin with `flink.`

@@ -20,6 +20,7 @@ package org.apache.seatunnel.translation.flink.source;
 import org.apache.seatunnel.shade.com.google.common.util.concurrent.ThreadFactoryBuilder;
 import org.apache.seatunnel.shade.com.typesafe.config.Config;
 
+import org.apache.seatunnel.api.common.metrics.TableMetrics;
 import org.apache.seatunnel.api.source.SourceSplit;
 import org.apache.seatunnel.api.source.event.ReaderCloseEvent;
 import org.apache.seatunnel.api.source.event.ReaderOpenEvent;
@@ -69,6 +70,18 @@ public class FlinkSourceReader<SplitT extends SourceSplit>
             org.apache.seatunnel.api.source.SourceReader<SeaTunnelRow, SplitT> sourceReader,
             org.apache.seatunnel.api.source.SourceReader.Context context,
             Config envConfig) {
+        this(
+                sourceReader,
+                context,
+                envConfig,
+                TableMetrics.unavailable("source", "TABLE_CATALOG_UNAVAILABLE"));
+    }
+
+    public FlinkSourceReader(
+            org.apache.seatunnel.api.source.SourceReader<SeaTunnelRow, SplitT> sourceReader,
+            org.apache.seatunnel.api.source.SourceReader.Context context,
+            Config envConfig,
+            TableMetrics tableMetrics) {
         this.scheduledExecutor =
                 Executors.newSingleThreadScheduledExecutor(
                         new ThreadFactoryBuilder()
@@ -80,7 +93,8 @@ public class FlinkSourceReader<SplitT extends SourceSplit>
                                 .build());
         this.sourceReader = sourceReader;
         this.context = context;
-        this.flinkRowCollector = new FlinkRowCollector(envConfig, context.getMetricsContext());
+        this.flinkRowCollector =
+                new FlinkRowCollector(envConfig, context.getMetricsContext(), tableMetrics);
     }
 
     @Override

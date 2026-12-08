@@ -20,6 +20,7 @@ package org.apache.seatunnel.connectors.cdc.base.source.enumerator;
 import org.apache.seatunnel.api.source.SourceEvent;
 import org.apache.seatunnel.api.source.SourceSplitEnumerator;
 import org.apache.seatunnel.connectors.cdc.base.source.enumerator.state.PendingSplitsState;
+import org.apache.seatunnel.connectors.cdc.base.source.event.CdcProgressEvent;
 import org.apache.seatunnel.connectors.cdc.base.source.event.CompletedSnapshotPhaseEvent;
 import org.apache.seatunnel.connectors.cdc.base.source.event.CompletedSnapshotSplitsAckEvent;
 import org.apache.seatunnel.connectors.cdc.base.source.event.CompletedSnapshotSplitsReportEvent;
@@ -52,6 +53,9 @@ public class IncrementalSourceEnumerator
 
     private final TreeSet<Integer> readersWithSplitReport = new TreeSet<>();
 
+    /** Attempt-local: Flink can retain registered readers after they have finished. */
+    private final TreeSet<Integer> readersWithNoMoreSplits = new TreeSet<>();
+
     private volatile boolean running;
 
     public IncrementalSourceEnumerator(
@@ -76,8 +80,9 @@ public class IncrementalSourceEnumerator
 
     @Override
     public synchronized void handleSplitRequest(int subtaskId) {
-        if (!context.registeredReaders().contains(subtaskId)) {
-            // reader failed between sending the request and now. skip this request.
+        if (!context.registeredReaders().contains(subtaskId)
+                || readersWithNoMoreSplits.contains(subtaskId)) {
+            // Ignore requests from a failed or already closed attempt.
             return;
         }
 
@@ -102,6 +107,7 @@ public class IncrementalSourceEnumerator
 
     @Override
     public void registerReader(int subtaskId) {
+        readersWithNoMoreSplits.remove(subtaskId);
         publishCdcProgress();
     }
 
@@ -213,6 +219,9 @@ public class IncrementalSourceEnumerator
                     LOG.info(
                             "No more splits available, signal no more splits to subtask {}",
                             nextAwaiting);
+                    // No further coordinator events may target this attempt: it can finish as
+                    // soon as this signal is delivered and can no longer acknowledge them.
+                    readersWithNoMoreSplits.add(nextAwaiting);
                     context.signalNoMoreSplits(nextAwaiting);
                     awaitingReader.remove();
                 }
@@ -221,8 +230,16 @@ public class IncrementalSourceEnumerator
     }
 
     private void publishCdcProgress() {
-        if (context.registeredReaders().contains(0)) {
-            context.sendEventToSourceReader(0, splitAssigner.getCdcProgress());
+        CdcProgressEvent progress = splitAssigner.getCdcProgress();
+        for (Integer subtaskId : context.registeredReaders()) {
+            if (readersWithNoMoreSplits.contains(subtaskId)) {
+                continue;
+            }
+            // Every reader needs the phase, including readers without a snapshot or binlog split.
+            // Preserve the full progress evidence on reader zero only.
+            context.sendEventToSourceReader(
+                    subtaskId,
+                    subtaskId == 0 ? progress : new CdcProgressEvent(progress.getPhase()));
         }
     }
 }

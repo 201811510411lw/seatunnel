@@ -19,6 +19,7 @@ package org.apache.seatunnel.translation.flink.source;
 
 import org.apache.seatunnel.shade.com.typesafe.config.Config;
 
+import org.apache.seatunnel.api.common.metrics.TableMetrics;
 import org.apache.seatunnel.api.serialization.Serializer;
 import org.apache.seatunnel.api.source.SeaTunnelSource;
 import org.apache.seatunnel.api.source.SourceSplit;
@@ -85,7 +86,18 @@ public class FlinkSource<SplitT extends SourceSplit, EnumStateT extends Serializ
                 new FlinkSourceReaderContext(readerContext, source);
         org.apache.seatunnel.api.source.SourceReader<SeaTunnelRow, SplitT> reader =
                 source.createReader(context);
-        return new FlinkSourceReader<>(reader, context, envConfig);
+        TableMetrics tableMetrics;
+        try {
+            tableMetrics =
+                    new TableMetrics(
+                            "source",
+                            source.getProducedCatalogTables().stream()
+                                    .map(table -> table.getTablePath().getFullName())
+                                    .collect(java.util.stream.Collectors.toList()));
+        } catch (RuntimeException unavailable) {
+            tableMetrics = TableMetrics.unavailable("source", "TABLE_CATALOG_UNAVAILABLE");
+        }
+        return new FlinkSourceReader<>(reader, context, envConfig, tableMetrics);
     }
 
     @Override

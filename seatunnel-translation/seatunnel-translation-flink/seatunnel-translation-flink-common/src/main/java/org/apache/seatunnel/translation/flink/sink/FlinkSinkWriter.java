@@ -21,6 +21,8 @@ import org.apache.seatunnel.api.common.metrics.Counter;
 import org.apache.seatunnel.api.common.metrics.Meter;
 import org.apache.seatunnel.api.common.metrics.MetricNames;
 import org.apache.seatunnel.api.common.metrics.MetricsContext;
+import org.apache.seatunnel.api.common.metrics.TableMetrics;
+import org.apache.seatunnel.api.common.metrics.TableMetricsProvider;
 import org.apache.seatunnel.api.sink.MultiTableResourceManager;
 import org.apache.seatunnel.api.sink.SupportResourceShare;
 import org.apache.seatunnel.api.sink.SupportSchemaEvolutionSinkWriter;
@@ -30,6 +32,7 @@ import org.apache.seatunnel.api.table.schema.event.SchemaChangeEvent;
 import org.apache.seatunnel.api.table.schema.exception.SchemaEvolutionErrorCode;
 import org.apache.seatunnel.api.table.schema.exception.SinkWriterSchemaException;
 import org.apache.seatunnel.api.table.type.SeaTunnelRow;
+import org.apache.seatunnel.translation.flink.metric.FlinkTableMetricsRegistrar;
 
 import org.apache.flink.api.connector.sink.Sink;
 import org.apache.flink.api.connector.sink.SinkWriter;
@@ -42,6 +45,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /**
@@ -67,6 +71,8 @@ public class FlinkSinkWriter<InputT, CommT, WriterStateT>
 
     private final Meter sinkWriterQPS;
 
+    private final Meter sinkWriteBytesPerSecond;
+
     private long checkpointId;
 
     private MultiTableResourceManager resourceManager;
@@ -83,9 +89,19 @@ public class FlinkSinkWriter<InputT, CommT, WriterStateT>
         this.sinkWriter = sinkWriter;
         this.checkpointId = checkpointId;
         MetricsContext metricsContext = context.getMetricsContext();
+        Supplier<List<TableMetrics>> tableMetrics =
+                sinkWriter instanceof TableMetricsProvider
+                        ? ((TableMetricsProvider) sinkWriter)::tableMetrics
+                        : () ->
+                                Collections.singletonList(
+                                        TableMetrics.unavailable(
+                                                "sink", "SINK_METRICS_UNSUPPORTED"));
+        FlinkTableMetricsRegistrar.register(metricsContext, tableMetrics);
         this.sinkWriteCount = metricsContext.counter(MetricNames.SINK_WRITE_COUNT);
         this.sinkWriteBytes = metricsContext.counter(MetricNames.SINK_WRITE_BYTES);
         this.sinkWriterQPS = metricsContext.meter(MetricNames.SINK_WRITE_QPS);
+        this.sinkWriteBytesPerSecond =
+                metricsContext.meter(MetricNames.SINK_WRITE_BYTES_PER_SECONDS);
         if (sinkWriter instanceof SupportResourceShare) {
             resourceManager =
                     ((SupportResourceShare) sinkWriter).initMultiTableResourceManager(1, 1);
@@ -153,10 +169,17 @@ public class FlinkSinkWriter<InputT, CommT, WriterStateT>
                 }
             }
 
+            if (TableMetrics.isControl(seaTunnelRow)) {
+                return;
+            }
+            Long payloadBytes = TableMetrics.payloadBytes(seaTunnelRow);
             sinkWriter.write((SeaTunnelRow) element);
             sinkWriteCount.inc();
-            sinkWriteBytes.inc(((SeaTunnelRow) element).getBytesSize());
             sinkWriterQPS.markEvent();
+            if (payloadBytes != null) {
+                sinkWriteBytes.inc(payloadBytes);
+                sinkWriteBytesPerSecond.markEvent(payloadBytes);
+            }
         } else {
             throw new InvalidClassException(
                     "only support SeaTunnelRow at now, the element Class is " + element.getClass());
