@@ -82,15 +82,19 @@ timeout expires; an unrelated short timeout must not interrupt ordered multi-tab
 
 ## Identity and completeness
 
-Each source/writer subtask also exposes `chronoforgeTableMetrics`, a bounded JSON gauge with
-protocol `version: 2`. It contains `jobId`, `subtaskIndex`, `attemptNumber`, `sampledAt`,
+Each source/writer subtask exposes its table catalog in one or more JSON gauges with protocol
+`version: 2`. A single gauge uses `chronoforgeTableMetrics`. When the catalog needs multiple
+gauges, the names use zero-based indices such as `chronoforgeTableMetrics__0_of_3`.
+Each gauge contains `jobId`, `subtaskIndex`, `attemptNumber`, `sampledAt`,
 `complete`, `truncated` and `tables`; each table includes direction, rows, bytes,
 `byteSemantics`, processing rates and optional committed metrics/proof time. Job/subtask/
 attempt identity is captured when the gauge is registered; `sampledAt` is refreshed on
 evaluation. A successful HTTP request alone does not prove a fresh attempt.
 
-Consumers must collect all expected source/writer subtasks, reject missing or stale samples,
-and reset rate baselines on attempt or byte-semantics changes. Native numeric samples and
+Consumers must collect every gauge shard for each expected source/writer subtask, with
+matching identities, complete coverage and no duplicate tables. Every shard carries its own
+sampling time. Consumers must reject missing or stale samples and reset rate baselines on
+attempt or byte-semantics changes. Native numeric samples and
 JSON samples are not an atomic cross-operator snapshot. Use the JSON envelope to establish
 identity and completeness rather than treating individual scalar reads as sufficient proof.
 
@@ -99,8 +103,10 @@ It retains independent payloads and failure fields while applying the same attem
 and evaluation-time `sampledAt` binding. MySQL delay describes the last incremental DML
 event at the deserialization-return boundary; it does not measure target commit delay.
 
-The catalog is bounded to 100 table identities, each at most 512 Java characters, and the
-JSON value is limited to 60,000 modified-UTF-8 bytes to fit Flink's metric dump protocol.
+Each table identity can contain up to 512 Java characters. The sorted catalog is partitioned
+at registration using the maximum serialized sizes of counters and rates plus space for
+attempt and time fields. Each JSON value fits in 60,000 modified UTF-8 bytes. Subtasks
+register native per-table numeric gauges when their catalog needs at most 800 such gauges.
 Missing catalogs, unsupported writers, unknown row identities, catalog changes, count
 overflow or truncated payloads fail closed. A byte overflow only hides bytes/BPS; missing
 commit evidence only hides committed values. Other sink connectors need a real target

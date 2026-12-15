@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -35,8 +36,11 @@ import java.util.TreeSet;
 public final class TableMetrics {
     public static final String GAUGE = "chronoforgeTableMetrics";
     public static final String BYTE_SEMANTICS = "SEATUNNEL_ROW_SIZE_V1";
-    public static final int MAX_TABLES = 100;
     public static final int MAX_PAYLOAD = 60000;
+    // Leave room for the versioned payload envelope and identity fields added by Flink.
+    private static final int PAYLOAD_ENVELOPE_BYTES = 256;
+    // Five nonnegative longs of up to 19 characters and four doubles of up to 24.
+    private static final int TABLE_NUMERIC_GROWTH_BYTES = 5 * (19 - 1) + 4 * (24 - 3);
     private static final long COMMIT_MAX_AGE_MILLIS = 30_000;
     private static final ObjectMapper JSON = new ObjectMapper();
     private final String direction;
@@ -57,11 +61,6 @@ public final class TableMetrics {
                 return;
             }
             counts.put(table, new Count(table));
-            if (counts.size() > MAX_TABLES) {
-                failureReason = "TABLE_LIMIT_EXCEEDED";
-                counts.clear();
-                return;
-            }
         }
     }
 
@@ -237,14 +236,60 @@ public final class TableMetrics {
     }
 
     public static Map<String, TableSnapshot> snapshot(List<TableMetrics> metrics) {
-        SnapshotResult result = aggregate(metrics);
-        return result.failure == null && boundedJson(result) != null
-                ? result.tables
-                : Collections.emptyMap();
+        return aggregate(metrics, null).tables;
+    }
+
+    /** Partitions the stable, sorted catalog using the largest possible table JSON values. */
+    public static List<Map<String, Set<String>>> shardCatalog(Map<String, TableSnapshot> catalog) {
+        List<Map<String, Set<String>>> shards = new ArrayList<>();
+        Map<String, Set<String>> shard = new LinkedHashMap<>();
+        int size = PAYLOAD_ENVELOPE_BYTES;
+        for (TableSnapshot entry : catalog.values()) {
+            int entrySize = maxTableJsonBytes(entry) + 1; // Table separator.
+            if (size + entrySize > MAX_PAYLOAD) {
+                shards.add(shard);
+                shard = new LinkedHashMap<>();
+                size = PAYLOAD_ENVELOPE_BYTES;
+            }
+            shard.computeIfAbsent(entry.direction, ignored -> new LinkedHashSet<>())
+                    .add(entry.table);
+            size += entrySize;
+        }
+        if (!shard.isEmpty()) {
+            shards.add(shard);
+        }
+        return shards;
+    }
+
+    private static int maxTableJsonBytes(TableSnapshot entry) {
+        TableSnapshot minimumNumbers =
+                new TableSnapshot(
+                        entry.table,
+                        entry.direction,
+                        0L,
+                        0L,
+                        0.0,
+                        0.0,
+                        0L,
+                        0L,
+                        0.0,
+                        0.0,
+                        "UNAVAILABLE",
+                        0L);
+        try {
+            return modifiedUtfBytes(JSON.writeValueAsString(minimumNumbers.asMap()))
+                    + TABLE_NUMERIC_GROWTH_BYTES;
+        } catch (Exception invalid) {
+            throw new IllegalStateException("Cannot size table metrics JSON", invalid);
+        }
     }
 
     public static String toJson(List<TableMetrics> metrics) {
-        SnapshotResult result = aggregate(metrics);
+        return toJson(metrics, null);
+    }
+
+    public static String toJson(List<TableMetrics> metrics, Map<String, Set<String>> shard) {
+        SnapshotResult result = aggregate(metrics, shard);
         String value = result.failure == null ? boundedJson(result) : null;
         if (value != null) return value;
         return failureJson(result.failure == null ? "TABLE_LIMIT_EXCEEDED" : result.failure);
@@ -283,7 +328,8 @@ public final class TableMetrics {
         return Double.isFinite(rate) && rate >= 0 ? rate : 0.0;
     }
 
-    private static SnapshotResult aggregate(List<TableMetrics> metrics) {
+    private static SnapshotResult aggregate(
+            List<TableMetrics> metrics, Map<String, Set<String>> shard) {
         if (metrics == null || metrics.isEmpty())
             return new SnapshotResult(Collections.emptyMap(), "TABLE_CATALOG_UNAVAILABLE");
         Map<String, MutableSnapshot> aggregate = new TreeMap<>();
@@ -299,7 +345,15 @@ public final class TableMetrics {
                     failure = metric.failureReason;
                     break;
                 }
-                for (String table : metric.counts.keySet()) {
+                Set<String> tables = metric.counts.keySet();
+                Set<String> selected =
+                        shard == null
+                                ? tables
+                                : shard.getOrDefault(metric.direction, Collections.emptySet());
+                Set<String> smaller = tables.size() < selected.size() ? tables : selected;
+                Set<String> larger = smaller == tables ? selected : tables;
+                for (String table : smaller) {
+                    if (smaller != larger && !larger.contains(table)) continue;
                     String key = metric.direction + "\u0000" + table;
                     MutableSnapshot target = aggregate.get(key);
                     if (target == null) {
@@ -308,10 +362,6 @@ public final class TableMetrics {
                     }
                     if (!target.add(metric.singleSnapshot(table, now))) {
                         failure = "COUNTER_OVERFLOW";
-                        break;
-                    }
-                    if (aggregate.size() > MAX_TABLES) {
-                        failure = "TABLE_LIMIT_EXCEEDED";
                         break;
                     }
                 }
@@ -342,14 +392,17 @@ public final class TableMetrics {
 
     /** Flink metric dumps use DataOutput.writeUTF's modified UTF-8 encoding. */
     public static boolean fitsMetricDump(String value) {
-        if (value == null) return false;
+        return value != null && modifiedUtfBytes(value) <= MAX_PAYLOAD;
+    }
+
+    private static int modifiedUtfBytes(String value) {
         int encodedSize = 0;
         for (int i = 0; i < value.length(); i++) {
             char c = value.charAt(i);
             encodedSize += c >= 1 && c <= 127 ? 1 : c <= 2047 ? 2 : 3;
-            if (encodedSize > MAX_PAYLOAD) return false;
+            if (encodedSize > MAX_PAYLOAD) break;
         }
-        return true;
+        return encodedSize;
     }
 
     private static String failureJson(String reason) {

@@ -22,28 +22,55 @@ import org.apache.seatunnel.api.common.metrics.MetricsContext;
 import org.apache.seatunnel.api.common.metrics.TableMetrics;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
 /** Registers REST-compatible table gauges backed by the writers' current counters. */
 public final class FlinkTableMetricsRegistrar {
+    static final String SHARD_SEPARATOR = "__";
+    private static final int MAX_NATIVE_GAUGES = 800;
+
     private FlinkTableMetricsRegistrar() {}
 
     public static void register(
             MetricsContext context, Supplier<List<TableMetrics>> metricsSupplier) {
         List<TableMetrics> initial = null;
-        Map<String, TableMetrics.TableSnapshot> catalog = null;
+        Map<String, TableMetrics.TableSnapshot> catalog = Collections.emptyMap();
+        List<Map<String, Set<String>>> shards = Collections.emptyList();
         try {
             initial = new ArrayList<>(metricsSupplier.get());
             catalog = TableMetrics.snapshot(initial);
+            shards = TableMetrics.shardCatalog(catalog);
         } catch (RuntimeException invalid) {
             // Keep the JSON status available even when the initial catalog cannot be read.
         }
         final List<TableMetrics> registered = initial;
-        context.gauge(TableMetrics.GAUGE, () -> json(metricsSupplier, registered));
-        if (catalog == null) {
+        if (shards.isEmpty()) {
+            context.gauge(TableMetrics.GAUGE, () -> json(metricsSupplier, registered, null));
+        } else {
+            for (int index = 0; index < shards.size(); index++) {
+                Map<String, Set<String>> shard = shards.get(index);
+                String name =
+                        shards.size() == 1
+                                ? TableMetrics.GAUGE
+                                : TableMetrics.GAUGE
+                                        + SHARD_SEPARATOR
+                                        + index
+                                        + "_of_"
+                                        + shards.size();
+                context.gauge(name, () -> json(metricsSupplier, registered, shard));
+            }
+        }
+        // JSON keeps full coverage without increasing the legacy native metric cardinality.
+        long nativeGaugeCount =
+                catalog.values().stream()
+                        .mapToLong(entry -> "sink".equals(entry.getDirection()) ? 8 : 4)
+                        .sum();
+        if (nativeGaugeCount > MAX_NATIVE_GAUGES) {
             return;
         }
         for (TableMetrics.TableSnapshot entry : catalog.values()) {
@@ -216,13 +243,16 @@ public final class FlinkTableMetricsRegistrar {
         return true;
     }
 
-    private static String json(Supplier<List<TableMetrics>> supplier, List<TableMetrics> initial) {
+    private static String json(
+            Supplier<List<TableMetrics>> supplier,
+            List<TableMetrics> initial,
+            Map<String, Set<String>> shard) {
         try {
             List<TableMetrics> current = supplier.get();
             if (initial != null && !sameProviders(initial, current)) {
                 return TableMetrics.unavailable("sink", "CATALOG_CHANGED").toJson();
             }
-            return TableMetrics.toJson(current);
+            return TableMetrics.toJson(current, shard);
         } catch (RuntimeException invalid) {
             return TableMetrics.unavailable("sink", "TABLE_METRICS_UNAVAILABLE").toJson();
         }

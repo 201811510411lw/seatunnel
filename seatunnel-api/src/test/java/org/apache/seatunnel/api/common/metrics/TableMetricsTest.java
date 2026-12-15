@@ -108,15 +108,15 @@ class TableMetricsTest {
     }
 
     @Test
-    void boundsCatalogAndRejectsMissingCatalog() throws Exception {
+    void retainsLargeCatalogAndRejectsMissingCatalog() throws Exception {
         TableMetrics metrics =
                 new TableMetrics(
                         "source",
-                        IntStream.range(0, 101)
+                        IntStream.range(0, 154)
                                 .mapToObj(i -> "db.t" + i)
                                 .collect(Collectors.toList()));
-        assertTrue(json(metrics).get("truncated").asBoolean());
-        assertEquals(0, json(metrics).get("tables").size());
+        assertTrue(json(metrics).get("complete").asBoolean());
+        assertEquals(154, json(metrics).get("tables").size());
         assertFalse(
                 json(new TableMetrics("source", Collections.emptyList()))
                         .get("complete")
@@ -233,7 +233,7 @@ class TableMetricsTest {
     }
 
     @Test
-    void failedAndOversizedSnapshotsAreEmpty() {
+    void snapshotCatalogIsIndependentOfSerializationLimit() {
         TableMetrics failed = new TableMetrics("source", Collections.singletonList("db.a"));
         failed.record("missing", 1);
         assertTrue(TableMetrics.snapshot(Collections.singletonList(failed)).isEmpty());
@@ -246,7 +246,7 @@ class TableMetricsTest {
                         IntStream.range(0, 70)
                                 .mapToObj(i -> longName + i)
                                 .collect(Collectors.toList()));
-        assertTrue(TableMetrics.snapshot(Collections.singletonList(oversized)).isEmpty());
+        assertEquals(70, TableMetrics.snapshot(Collections.singletonList(oversized)).size());
     }
 
     @Test

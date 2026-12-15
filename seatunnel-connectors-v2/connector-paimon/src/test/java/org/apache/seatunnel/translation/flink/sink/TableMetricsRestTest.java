@@ -179,8 +179,11 @@ class TableMetricsRestTest {
                         for (JsonNode metric : get(endpoint)) {
                             String id = metric.path("id").asText();
                             discoveredIds.add(id);
-                            if (id.endsWith(TableMetrics.GAUGE)
-                                    || id.contains("SourceReceived") && id.contains("#")
+                            if (isTableGauge(id)
+                                    || id.contains("SourceReceived")
+                                            && (id.endsWith("#source%2Ea")
+                                                    || id.endsWith("#source%2Eb")
+                                                    || id.endsWith("#source%2Eidle"))
                                     || id.contains("SinkWrite") && id.contains("#")
                                     || id.contains("SinkCommitted") && id.contains("#")) {
                                 ids.add(id);
@@ -195,9 +198,10 @@ class TableMetricsRestTest {
                                                 + "?get="
                                                 + URLEncoder.encode(
                                                         String.join(",", ids), "UTF-8"));
+                        Set<String> subtaskTables = new TreeSet<>();
                         for (JsonNode value : values) {
                             String id = value.get("id").asText();
-                            if (!id.endsWith(TableMetrics.GAUGE)) {
+                            if (!isTableGauge(id)) {
                                 if (!value.hasNonNull("value")
                                         || "null".equals(value.get("value").asText())) {
                                     continue;
@@ -269,6 +273,7 @@ class TableMetricsRestTest {
                             assertTrue(sampledAt > 0 && sampledAt <= System.currentTimeMillis());
                             assertTrue(System.currentTimeMillis() - sampledAt < 30000);
                             for (JsonNode table : payload.get("tables")) {
+                                assertTrue(subtaskTables.add(table.get("table").asText()));
                                 assertEquals(
                                         TableMetrics.BYTE_SEMANTICS,
                                         table.get("byteSemantics").asText());
@@ -301,7 +306,8 @@ class TableMetricsRestTest {
                     }
                 }
                 complete =
-                        observed == 4
+                        observed == 6
+                                && totals.size() == 155
                                 && Long.valueOf(1).equals(totals.get("source.a"))
                                 && Long.valueOf(1).equals(totals.get("source.b"))
                                 && Long.valueOf(2).equals(totals.get("target.merged"))
@@ -376,18 +382,27 @@ class TableMetricsRestTest {
         return ReadonlyConfig.fromMap(config);
     }
 
+    private static boolean isTableGauge(String id) {
+        return id.endsWith(TableMetrics.GAUGE)
+                || id.endsWith(TableMetrics.GAUGE + "__0_of_2")
+                || id.endsWith(TableMetrics.GAUGE + "__1_of_2");
+    }
+
     public static class MetricsSource extends RichParallelSourceFunction<SeaTunnelRow> {
         private volatile boolean running = true;
 
         @Override
         public void run(SourceContext<SeaTunnelRow> context) throws Exception {
+            List<String> tables =
+                    new ArrayList<>(Arrays.asList("source.a", "source.b", "source.idle"));
+            for (int i = 0; i < 151; i++) {
+                tables.add("source.member_record_" + i);
+            }
             FlinkRowCollector collector =
                     new FlinkRowCollector(
                             ConfigFactory.empty(),
                             new FlinkMetricContext((StreamingRuntimeContext) getRuntimeContext()),
-                            new TableMetrics(
-                                    "source",
-                                    Arrays.asList("source.a", "source.b", "source.idle")));
+                            new TableMetrics("source", tables));
             collector.withReaderOutput(
                     new ReaderOutput<SeaTunnelRow>() {
                         @Override

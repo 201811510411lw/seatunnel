@@ -83,7 +83,10 @@ public class FlinkMetricContext implements MetricsContext {
 
     @Override
     public <T> Gauge<T> gauge(String name, Gauge<T> gauge) {
-        final boolean tableMetrics = TableMetrics.GAUGE.equals(name);
+        final boolean tableMetrics =
+                TableMetrics.GAUGE.equals(name)
+                        || name.startsWith(
+                                TableMetrics.GAUGE + FlinkTableMetricsRegistrar.SHARD_SEPARATOR);
         if (tableMetrics || "chronoforgeCdcDelay".equals(name)) {
             // REST metric caches can outlive an execution attempt. Bind the value itself to
             // the task that produced its counters, rather than trusting the endpoint alone.
